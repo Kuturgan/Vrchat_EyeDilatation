@@ -3,5 +3,5 @@
     <Platform Name="x64" />
     <Platform Name="x86" />
   </Configurations>
-  <Project Path="Vrchat_EyeDilatation.vcxproj" />
+  <Project Path="Vrchat_EyeDilatation.vcxproj" Id="79aad598-160e-4750-8520-9a063c76ad62" />
 </Solution>
