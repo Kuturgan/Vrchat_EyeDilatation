@@ -28,6 +28,9 @@ namespace
     constexpr float kCurveMinLuminance = 0.001F;
     constexpr float kCurveMaxLuminance = 1.0F;
     constexpr float kCurvePointMinGap = 0.000001F;
+    constexpr float kBinaryStep = 1.0F / 7.0F;
+    constexpr float kDefaultBinaryHysteresisPercent = 10.0F;
+    constexpr float kMaxBinaryHysteresisPercent = 45.0F;
 
     enum ControlId
     {
@@ -47,6 +50,13 @@ namespace
         IDC_POINT_ADD,
         IDC_POINT_DELETE,
         IDC_CURVE_RESET,
+        IDC_BINARY_ENABLED,
+        IDC_BINARY_PATH1,
+        IDC_BINARY_PATH2,
+        IDC_BINARY_PATH4,
+        IDC_BINARY_HYSTERESIS,
+        IDC_BINARY_HYSTERESIS_PERCENT,
+        IDC_AUTO_START,
     };
 
     struct CurvePoint
@@ -58,11 +68,10 @@ namespace
     std::vector<CurvePoint> MakeDefaultCurve()
     {
         return {
-            { 0.001F, 1.00F },
-            { 0.010F, 0.25F },
-            { 0.100F, 0.50F },
-            { 0.200F, 0.75F },
-            { 0.300F, 0.00F },
+            { 0.001000000F, 1.000000000F },
+            { 0.057126090F, 0.498701304F },
+            { 0.205905989F, 0.244155839F },
+            { 0.429628760F, 0.000000000F },
         };
     }
 
@@ -75,10 +84,21 @@ namespace
         HWND rateEdit{};
         HWND statusLabel{};
         HWND metricsLabel{};
+        HWND autoStartCheck{};
 
         HWND curveList{};
         HWND pointLuminanceEdit{};
         HWND pointDilationEdit{};
+        HWND binaryEnabledCheck{};
+        HWND binaryPath1Edit{};
+        HWND binaryPath2Edit{};
+        HWND binaryPath4Edit{};
+        HWND binaryHysteresisCheck{};
+        HWND binaryHysteresisPercentEdit{};
+        HWND binaryCurrentLabel{};
+        HWND binaryState1Label{};
+        HWND binaryState2Label{};
+        HWND binaryState4Label{};
 
         SOCKET socketFd{ INVALID_SOCKET };
         sockaddr_in targetAddr{};
@@ -88,8 +108,19 @@ namespace
         int port{ 9000 };
         std::string oscPath{ "/avatar/parameters/FT/v2/PupilDilation" };
         int sampleRateHz{ 10 };
+        bool autoStartOnVrchatDetected{ false };
+        bool binaryOutputEnabled{ true };
+        std::string binaryPath1{ "/avatar/parameters/FT/v2/PupilDilation1" };
+        std::string binaryPath2{ "/avatar/parameters/FT/v2/PupilDilation2" };
+        std::string binaryPath4{ "/avatar/parameters/FT/v2/PupilDilation4" };
+        bool binaryHysteresisEnabled{ true };
+        float binaryHysteresisPercent{ kDefaultBinaryHysteresisPercent };
+        int currentBinaryLevel{ -1 };
+        int lastSentBinaryLevel{ -1 };
 
         HWND vrchatWindow{};
+        bool vrchatWasDetected{ false };
+        bool manuallyStoppedForCurrentVrchatSession{ false };
         float lastLuminance{ 0.0F };
         float lastDilation{ 0.0F };
         std::vector<float> dilationHistory{};
@@ -115,6 +146,96 @@ namespace
     {
         return std::clamp(value, 0.0F, 1.0F);
     }
+
+    constexpr int ComputeBinaryLevel(float dilation)
+    {
+        const float clamped = std::clamp(dilation, 0.0F, 1.0F);
+        return std::clamp(static_cast<int>(clamped * 7.0F + 0.5F), 0, 7);
+    }
+
+    constexpr int ComputeBinaryLevelWithHysteresis(
+        float dilation, int currentLevel, bool hysteresisEnabled, float hysteresisPercent)
+    {
+        const float clamped = std::clamp(dilation, 0.0F, 1.0F);
+        if (!hysteresisEnabled || currentLevel < 0 || currentLevel > 7)
+        {
+            return ComputeBinaryLevel(clamped);
+        }
+
+        const float percent = std::clamp(hysteresisPercent, 0.0F, kMaxBinaryHysteresisPercent);
+        const float hysteresis = kBinaryStep * percent / 100.0F;
+        int level = currentLevel;
+        while (level < 7 && clamped > (static_cast<float>(level) + 0.5F) * kBinaryStep + hysteresis)
+        {
+            ++level;
+        }
+        while (level > 0 && clamped < (static_cast<float>(level) - 0.5F) * kBinaryStep - hysteresis)
+        {
+            --level;
+        }
+        return level;
+    }
+
+    constexpr bool VerifyAllBinaryBoundaries()
+    {
+        constexpr float epsilon = 0.000001F;
+        constexpr float hysteresisPercent = 10.0F;
+        constexpr float hysteresis = kBinaryStep * hysteresisPercent / 100.0F;
+        for (int lowerLevel = 0; lowerLevel < 7; ++lowerLevel)
+        {
+            const float boundary = (static_cast<float>(lowerLevel) + 0.5F) * kBinaryStep;
+            if (ComputeBinaryLevel(boundary - epsilon) != lowerLevel
+                || ComputeBinaryLevel(boundary) != lowerLevel + 1
+                || ComputeBinaryLevel(boundary + epsilon) != lowerLevel + 1)
+            {
+                return false;
+            }
+            if (ComputeBinaryLevelWithHysteresis(
+                    boundary + hysteresis, lowerLevel, true, hysteresisPercent) != lowerLevel
+                || ComputeBinaryLevelWithHysteresis(
+                    boundary + hysteresis + epsilon, lowerLevel, true, hysteresisPercent) != lowerLevel + 1
+                || ComputeBinaryLevelWithHysteresis(
+                    boundary - hysteresis, lowerLevel + 1, true, hysteresisPercent) != lowerLevel + 1
+                || ComputeBinaryLevelWithHysteresis(
+                    boundary - hysteresis - epsilon, lowerLevel + 1, true, hysteresisPercent) != lowerLevel)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    constexpr bool ShouldAutoStart(
+        bool enabled, bool running, bool vrchatDetectionEdge, bool manuallyStoppedForSession)
+    {
+        return enabled && !running && vrchatDetectionEdge && !manuallyStoppedForSession;
+    }
+
+    static_assert(ComputeBinaryLevel(0.00F) == 0 && ComputeBinaryLevel(0.05F) == 0);
+    static_assert(ComputeBinaryLevel(0.10F) == 1 && ComputeBinaryLevel(0.20F) == 1);
+    static_assert(ComputeBinaryLevel(0.30F) == 2 && ComputeBinaryLevel(0.43F) == 3);
+    static_assert(ComputeBinaryLevel(0.57F) == 4 && ComputeBinaryLevel(0.72F) == 5);
+    static_assert(ComputeBinaryLevel(0.86F) == 6 && ComputeBinaryLevel(0.95F) == 7);
+    static_assert(ComputeBinaryLevel(1.00F) == 7);
+    static_assert(ComputeBinaryLevel(0.5F / 7.0F) == 1);
+    static_assert(ComputeBinaryLevel(1.5F / 7.0F) == 2);
+    static_assert(ComputeBinaryLevel(2.5F / 7.0F) == 3);
+    static_assert(ComputeBinaryLevel(3.5F / 7.0F) == 4);
+    static_assert(ComputeBinaryLevel(4.5F / 7.0F) == 5);
+    static_assert(ComputeBinaryLevel(5.5F / 7.0F) == 6);
+    static_assert(ComputeBinaryLevel(6.5F / 7.0F) == 7);
+    static_assert(ComputeBinaryLevelWithHysteresis(0.64F, 4, true, 10.0F) == 4);
+    static_assert(ComputeBinaryLevelWithHysteresis(0.66F, 4, true, 10.0F) == 5);
+    static_assert(ComputeBinaryLevelWithHysteresis(0.64F, 5, true, 10.0F) == 5);
+    static_assert(ComputeBinaryLevelWithHysteresis(0.62F, 5, true, 10.0F) == 4);
+    static_assert(ComputeBinaryLevelWithHysteresis(0.90F, 1, true, 10.0F) == 6);
+    static_assert(ComputeBinaryLevelWithHysteresis(0.10F, 6, true, 10.0F) == 1);
+    static_assert(VerifyAllBinaryBoundaries());
+    static_assert(ShouldAutoStart(true, false, true, false));
+    static_assert(!ShouldAutoStart(false, false, true, false));
+    static_assert(!ShouldAutoStart(true, true, true, false));
+    static_assert(!ShouldAutoStart(true, false, false, false));
+    static_assert(!ShouldAutoStart(true, false, true, true));
 
     std::wstring ToWide(const std::string& value)
     {
@@ -309,6 +430,15 @@ namespace
 
         swprintf_s(numericText, L"%d", app.sampleRateHz);
         SetWindowTextW(app.rateEdit, numericText);
+        Button_SetCheck(app.autoStartCheck, app.autoStartOnVrchatDetected ? BST_CHECKED : BST_UNCHECKED);
+
+        Button_SetCheck(app.binaryEnabledCheck, app.binaryOutputEnabled ? BST_CHECKED : BST_UNCHECKED);
+        SetWindowTextW(app.binaryPath1Edit, ToWide(app.binaryPath1).c_str());
+        SetWindowTextW(app.binaryPath2Edit, ToWide(app.binaryPath2).c_str());
+        SetWindowTextW(app.binaryPath4Edit, ToWide(app.binaryPath4).c_str());
+        Button_SetCheck(app.binaryHysteresisCheck, app.binaryHysteresisEnabled ? BST_CHECKED : BST_UNCHECKED);
+        swprintf_s(numericText, L"%.1f", app.binaryHysteresisPercent);
+        SetWindowTextW(app.binaryHysteresisPercentEdit, numericText);
 
         UpdateCurveList(app);
     }
@@ -362,6 +492,23 @@ namespace
 
         app.port = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"Port", app.port, app.configPath.c_str()));
         app.sampleRateHz = static_cast<int>(GetPrivateProfileIntW(L"Settings", L"SampleRateHz", app.sampleRateHz, app.configPath.c_str()));
+        app.autoStartOnVrchatDetected = GetPrivateProfileIntW(
+            L"Settings", L"AutoStartOnVrchatDetected", 0, app.configPath.c_str()) != 0;
+
+        app.binaryOutputEnabled = GetPrivateProfileIntW(L"BinaryOutput", L"Enabled", 1, app.configPath.c_str()) != 0;
+        GetPrivateProfileStringW(L"BinaryOutput", L"Path1", ToWide(app.binaryPath1).c_str(), buffer, static_cast<DWORD>(std::size(buffer)), app.configPath.c_str());
+        app.binaryPath1 = ToUtf8(buffer);
+        GetPrivateProfileStringW(L"BinaryOutput", L"Path2", ToWide(app.binaryPath2).c_str(), buffer, static_cast<DWORD>(std::size(buffer)), app.configPath.c_str());
+        app.binaryPath2 = ToUtf8(buffer);
+        GetPrivateProfileStringW(L"BinaryOutput", L"Path4", ToWide(app.binaryPath4).c_str(), buffer, static_cast<DWORD>(std::size(buffer)), app.configPath.c_str());
+        app.binaryPath4 = ToUtf8(buffer);
+        app.binaryHysteresisEnabled = GetPrivateProfileIntW(L"BinaryOutput", L"HysteresisEnabled", 1, app.configPath.c_str()) != 0;
+        GetPrivateProfileStringW(L"BinaryOutput", L"HysteresisPercent", L"10.0", buffer, static_cast<DWORD>(std::size(buffer)), app.configPath.c_str());
+        wchar_t* hysteresisEnd = nullptr;
+        const float loadedHysteresis = std::wcstof(buffer, &hysteresisEnd);
+        app.binaryHysteresisPercent = hysteresisEnd != buffer && std::isfinite(loadedHysteresis)
+            ? std::clamp(loadedHysteresis, 0.0F, kMaxBinaryHysteresisPercent)
+            : kDefaultBinaryHysteresisPercent;
 
         const int curveCount = std::clamp(
             static_cast<int>(GetPrivateProfileIntW(L"Curve", L"Count", 0, app.configPath.c_str())),
@@ -415,6 +562,19 @@ namespace
 
         swprintf_s(numericText, L"%d", app.sampleRateHz);
         WritePrivateProfileStringW(L"Settings", L"SampleRateHz", numericText, app.configPath.c_str());
+        WritePrivateProfileStringW(
+            L"Settings",
+            L"AutoStartOnVrchatDetected",
+            app.autoStartOnVrchatDetected ? L"1" : L"0",
+            app.configPath.c_str());
+
+        WritePrivateProfileStringW(L"BinaryOutput", L"Enabled", app.binaryOutputEnabled ? L"1" : L"0", app.configPath.c_str());
+        WritePrivateProfileStringW(L"BinaryOutput", L"Path1", ToWide(app.binaryPath1).c_str(), app.configPath.c_str());
+        WritePrivateProfileStringW(L"BinaryOutput", L"Path2", ToWide(app.binaryPath2).c_str(), app.configPath.c_str());
+        WritePrivateProfileStringW(L"BinaryOutput", L"Path4", ToWide(app.binaryPath4).c_str(), app.configPath.c_str());
+        WritePrivateProfileStringW(L"BinaryOutput", L"HysteresisEnabled", app.binaryHysteresisEnabled ? L"1" : L"0", app.configPath.c_str());
+        swprintf_s(numericText, L"%.3f", app.binaryHysteresisPercent);
+        WritePrivateProfileStringW(L"BinaryOutput", L"HysteresisPercent", numericText, app.configPath.c_str());
 
         const int oldCurveCount = static_cast<int>(GetPrivateProfileIntW(L"Curve", L"Count", 0, app.configPath.c_str()));
         swprintf_s(numericText, L"%zu", app.curve.size());
@@ -439,10 +599,28 @@ namespace
 
     bool ReadConfigFromUi(AppState& app)
     {
+        const bool wasBinaryEnabled = app.binaryOutputEnabled;
         app.ip = ToUtf8(GetControlText(app.ipEdit));
         app.oscPath = ToUtf8(GetControlText(app.pathEdit));
         app.port = static_cast<int>(std::wcstol(GetControlText(app.portEdit).c_str(), nullptr, 10));
         app.sampleRateHz = static_cast<int>(std::wcstol(GetControlText(app.rateEdit).c_str(), nullptr, 10));
+        app.autoStartOnVrchatDetected = Button_GetCheck(app.autoStartCheck) == BST_CHECKED;
+        app.binaryOutputEnabled = Button_GetCheck(app.binaryEnabledCheck) == BST_CHECKED;
+        app.binaryPath1 = ToUtf8(GetControlText(app.binaryPath1Edit));
+        app.binaryPath2 = ToUtf8(GetControlText(app.binaryPath2Edit));
+        app.binaryPath4 = ToUtf8(GetControlText(app.binaryPath4Edit));
+        app.binaryHysteresisEnabled = Button_GetCheck(app.binaryHysteresisCheck) == BST_CHECKED;
+
+        const std::wstring hysteresisText = GetControlText(app.binaryHysteresisPercentEdit);
+        wchar_t* hysteresisEnd = nullptr;
+        const float hysteresis = std::wcstof(hysteresisText.c_str(), &hysteresisEnd);
+        if (hysteresisEnd == hysteresisText.c_str() || *hysteresisEnd != L'\0' || !std::isfinite(hysteresis)
+            || hysteresis < 0.0F || hysteresis > kMaxBinaryHysteresisPercent)
+        {
+            SetStatus(app, L"Hysteresis must be a number from 0 to 45 percent.");
+            return false;
+        }
+        app.binaryHysteresisPercent = hysteresis;
 
         app.sampleRateHz = std::clamp(app.sampleRateHz, 1, 120);
         app.port = std::clamp(app.port, 1, 65535);
@@ -451,6 +629,22 @@ namespace
         {
             SetStatus(app, L"IP or OSC path is empty.");
             return false;
+        }
+
+        const auto invalidOscPath = [](const std::string& path)
+            {
+                return path.empty() || path.front() != '/';
+            };
+        if (app.binaryOutputEnabled
+            && (invalidOscPath(app.binaryPath1) || invalidOscPath(app.binaryPath2) || invalidOscPath(app.binaryPath4)))
+        {
+            SetStatus(app, L"Binary output requires three non-empty OSC paths beginning with '/'.");
+            return false;
+        }
+
+        if (!wasBinaryEnabled && app.binaryOutputEnabled)
+        {
+            app.lastSentBinaryLevel = -1;
         }
 
         ApplyStateToUi(app);
@@ -725,6 +919,7 @@ namespace
         }
 
         app.targetAddr = addr;
+        app.lastSentBinaryLevel = -1;
         return true;
     }
 
@@ -970,6 +1165,83 @@ namespace
         return sent == static_cast<int>(payload.size());
     }
 
+    bool SendOscBool(const AppState& app, const std::string& path, bool value)
+    {
+        if (app.socketFd == INVALID_SOCKET || path.empty() || path.front() != '/')
+        {
+            return false;
+        }
+
+        std::vector<std::uint8_t> payload;
+        payload.reserve(path.size() + 8);
+        AppendOscString(payload, path);
+        AppendOscString(payload, value ? ",T" : ",F");
+
+        const int sent = sendto(
+            app.socketFd,
+            reinterpret_cast<const char*>(payload.data()),
+            static_cast<int>(payload.size()),
+            0,
+            reinterpret_cast<const sockaddr*>(&app.targetAddr),
+            sizeof(app.targetAddr));
+        return sent == static_cast<int>(payload.size());
+    }
+
+    void UpdateBinaryUi(const AppState& app)
+    {
+        const int level = app.currentBinaryLevel >= 0 ? app.currentBinaryLevel : ComputeBinaryLevel(app.lastDilation);
+        const bool bit1 = (level & 1) != 0;
+        const bool bit2 = (level & 2) != 0;
+        const bool bit4 = (level & 4) != 0;
+
+        wchar_t summary[160]{};
+        swprintf_s(
+            summary,
+            L"Current dilation: %.3f     Remote level: %d / 7     Binary: %d%d%d",
+            app.lastDilation,
+            level,
+            bit4 ? 1 : 0,
+            bit2 ? 1 : 0,
+            bit1 ? 1 : 0);
+        SetWindowTextW(app.binaryCurrentLabel, summary);
+        SetWindowTextW(app.binaryState1Label, bit1 ? L"ON" : L"OFF");
+        SetWindowTextW(app.binaryState2Label, bit2 ? L"ON" : L"OFF");
+        SetWindowTextW(app.binaryState4Label, bit4 ? L"ON" : L"OFF");
+    }
+
+    bool UpdateBinaryOutput(AppState& app, bool forceSend)
+    {
+        app.currentBinaryLevel = ComputeBinaryLevelWithHysteresis(
+            app.lastDilation,
+            app.currentBinaryLevel,
+            app.binaryHysteresisEnabled,
+            app.binaryHysteresisPercent);
+        UpdateBinaryUi(app);
+
+        if (!app.binaryOutputEnabled)
+        {
+            return true;
+        }
+        if (!forceSend && app.currentBinaryLevel == app.lastSentBinaryLevel)
+        {
+            return true;
+        }
+        if (app.socketFd == INVALID_SOCKET)
+        {
+            return false;
+        }
+
+        const bool bit1 = (app.currentBinaryLevel & 1) != 0;
+        const bool bit2 = (app.currentBinaryLevel & 2) != 0;
+        const bool bit4 = (app.currentBinaryLevel & 4) != 0;
+        const bool sent1 = SendOscBool(app, app.binaryPath1, bit1);
+        const bool sent2 = SendOscBool(app, app.binaryPath2, bit2);
+        const bool sent4 = SendOscBool(app, app.binaryPath4, bit4);
+        const bool sent = sent1 && sent2 && sent4;
+        app.lastSentBinaryLevel = sent ? app.currentBinaryLevel : -1;
+        return sent;
+    }
+
     void UpdateMetrics(AppState& app)
     {
         wchar_t buffer[320]{};
@@ -981,6 +1253,7 @@ namespace
             app.sampleRateHz,
             app.curve.size());
         SetWindowTextW(app.metricsLabel, buffer);
+        UpdateBinaryUi(app);
     }
 
     void RefreshAfterCurveChange(AppState& app, bool sendValue)
@@ -991,9 +1264,36 @@ namespace
         if (sendValue && app.running && app.socketFd != INVALID_SOCKET)
         {
             SendOscValue(app, app.lastDilation);
+            UpdateBinaryOutput(app, false);
         }
 
         InvalidateRect(app.window, nullptr, FALSE);
+    }
+
+    bool StartSampling(AppState& app, bool manualStart)
+    {
+        if (!ReadConfigFromUi(app) || !InitializeOsc(app))
+        {
+            return false;
+        }
+
+        if (manualStart)
+        {
+            app.manuallyStoppedForCurrentVrchatSession = false;
+        }
+
+        app.running = true;
+        app.lastSentBinaryLevel = -1;
+        SaveSettings(app);
+        const UINT intervalMs = static_cast<UINT>(1000 / std::max(1, app.sampleRateHz));
+        SetTimer(app.window, kTimerId, intervalMs, nullptr);
+        const bool binarySent = UpdateBinaryOutput(app, true);
+        SetStatus(
+            app,
+            binarySent
+                ? (manualStart ? L"Started." : L"VRChat detected - started automatically.")
+                : L"Started; binary OSC send failed.");
+        return true;
     }
 
     void OnSample(AppState& app)
@@ -1001,6 +1301,26 @@ namespace
         if (!app.vrchatWindow || !IsWindow(app.vrchatWindow))
         {
             app.vrchatWindow = FindVrChatWindow(app.window);
+        }
+
+        const bool vrchatDetected = app.vrchatWindow != nullptr;
+        const bool vrchatDetectionEdge = vrchatDetected && !app.vrchatWasDetected;
+        if (!vrchatDetected)
+        {
+            app.manuallyStoppedForCurrentVrchatSession = false;
+        }
+        app.vrchatWasDetected = vrchatDetected;
+
+        if (ShouldAutoStart(
+                app.autoStartOnVrchatDetected,
+                app.running,
+                vrchatDetectionEdge,
+                app.manuallyStoppedForCurrentVrchatSession))
+        {
+            if (!StartSampling(app, false))
+            {
+                return;
+            }
         }
 
         if (!app.running)
@@ -1024,7 +1344,8 @@ namespace
 
         app.lastLuminance = luminance.value();
         app.lastDilation = ComputeDilation(app, app.lastLuminance);
-        const bool sent = SendOscValue(app, app.lastDilation);
+        const bool floatSent = SendOscValue(app, app.lastDilation);
+        const bool binarySent = UpdateBinaryOutput(app, false);
 
         app.dilationHistory.push_back(app.lastDilation);
         if (app.dilationHistory.size() > kHistorySize)
@@ -1033,7 +1354,7 @@ namespace
         }
 
         UpdateMetrics(app);
-        SetStatus(app, sent ? L"Running - OSC sent." : L"Running - OSC send failed.");
+        SetStatus(app, floatSent && binarySent ? L"Running - OSC sent." : L"Running - OSC send failed.");
         InvalidateRect(app.window, nullptr, FALSE);
     }
 
@@ -1305,8 +1626,14 @@ namespace
         app.statusLabel = CreateWindowW(
             L"STATIC", L"Ready.",
             WS_CHILD | WS_VISIBLE,
-            20, 95, 950, 22,
+            20, 95, 610, 22,
             hwnd, reinterpret_cast<HMENU>(IDC_STATUS), nullptr, nullptr);
+
+        app.autoStartCheck = CreateWindowW(
+            L"BUTTON", L"Auto-start when VRChat is detected",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            650, 92, 290, 24,
+            hwnd, reinterpret_cast<HMENU>(IDC_AUTO_START), nullptr, nullptr);
 
         app.metricsLabel = CreateWindowW(
             L"STATIC", L"Luminance: 0.000000 | Dilation: 0.000 | Rate: 10 Hz",
@@ -1362,6 +1689,69 @@ namespace
             hwnd, reinterpret_cast<HMENU>(IDC_CURVE_RESET), nullptr, nullptr);
 
         addLabel(745, 580, 225, 35, L"Drag a point. Double-click to add.\nRight-click a point to delete.");
+
+        CreateWindowW(
+            L"BUTTON", L"Remote / Binary Output",
+            WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+            20, 750, 950, 245,
+            hwnd, nullptr, nullptr, nullptr);
+
+        app.binaryEnabledCheck = CreateWindowW(
+            L"BUTTON", L"Enabled",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            40, 775, 100, 22,
+            hwnd, reinterpret_cast<HMENU>(IDC_BINARY_ENABLED), nullptr, nullptr);
+
+        app.binaryCurrentLabel = CreateWindowW(
+            L"STATIC", L"Current dilation: 0.000     Remote level: 0 / 7     Binary: 000",
+            WS_CHILD | WS_VISIBLE,
+            165, 777, 560, 20,
+            hwnd, nullptr, nullptr, nullptr);
+
+        app.binaryHysteresisCheck = CreateWindowW(
+            L"BUTTON", L"Binary hysteresis",
+            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+            735, 775, 145, 22,
+            hwnd, reinterpret_cast<HMENU>(IDC_BINARY_HYSTERESIS), nullptr, nullptr);
+        app.binaryHysteresisPercentEdit = CreateWindowW(
+            L"EDIT", L"10.0",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+            875, 773, 50, 24,
+            hwnd, reinterpret_cast<HMENU>(IDC_BINARY_HYSTERESIS_PERCENT), nullptr, nullptr);
+        addLabel(930, 777, 25, 20, L"%");
+
+        addLabel(40, 810, 690, 20, L"Parameter path");
+        addLabel(755, 810, 60, 20, L"Weight");
+        addLabel(875, 810, 60, 20, L"Value");
+
+        app.binaryPath1Edit = CreateWindowW(
+            L"EDIT", L"/avatar/parameters/FT/v2/PupilDilation1",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+            40, 835, 690, 24,
+            hwnd, reinterpret_cast<HMENU>(IDC_BINARY_PATH1), nullptr, nullptr);
+        addLabel(775, 838, 20, 20, L"1");
+        app.binaryState1Label = CreateWindowW(L"STATIC", L"OFF", WS_CHILD | WS_VISIBLE,
+            875, 838, 60, 20, hwnd, nullptr, nullptr, nullptr);
+
+        app.binaryPath2Edit = CreateWindowW(
+            L"EDIT", L"/avatar/parameters/FT/v2/PupilDilation2",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+            40, 870, 690, 24,
+            hwnd, reinterpret_cast<HMENU>(IDC_BINARY_PATH2), nullptr, nullptr);
+        addLabel(775, 873, 20, 20, L"2");
+        app.binaryState2Label = CreateWindowW(L"STATIC", L"OFF", WS_CHILD | WS_VISIBLE,
+            875, 873, 60, 20, hwnd, nullptr, nullptr, nullptr);
+
+        app.binaryPath4Edit = CreateWindowW(
+            L"EDIT", L"/avatar/parameters/FT/v2/PupilDilation4",
+            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+            40, 905, 690, 24,
+            hwnd, reinterpret_cast<HMENU>(IDC_BINARY_PATH4), nullptr, nullptr);
+        addLabel(775, 908, 20, 20, L"4");
+        app.binaryState4Label = CreateWindowW(L"STATIC", L"OFF", WS_CHILD | WS_VISIBLE,
+            875, 908, 60, 20, hwnd, nullptr, nullptr, nullptr);
+
+        addLabel(40, 950, 895, 20, L"Edit paths or hysteresis above, then click Apply. Binary values are sent only when the level changes.");
     }
 
     LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -1398,7 +1788,8 @@ namespace
                 if (ReadConfigFromUi(*app) && InitializeOsc(*app))
                 {
                     SaveSettings(*app);
-                    SetStatus(*app, L"Configuration applied.");
+                    const bool binarySent = UpdateBinaryOutput(*app, true);
+                    SetStatus(*app, binarySent ? L"Configuration applied." : L"Configuration applied; binary OSC send failed.");
                     const UINT intervalMs = app->running
                         ? static_cast<UINT>(1000 / std::max(1, app->sampleRateHz))
                         : kIdlePollMs;
@@ -1408,18 +1799,45 @@ namespace
                 break;
 
             case IDC_START:
-                if (ReadConfigFromUi(*app) && InitializeOsc(*app))
+                if (StartSampling(*app, true))
                 {
-                    app->running = true;
-                    SaveSettings(*app);
-                    const UINT intervalMs = static_cast<UINT>(1000 / std::max(1, app->sampleRateHz));
-                    SetTimer(hwnd, kTimerId, intervalMs, nullptr);
                     OnSample(*app);
+                }
+                break;
+
+            case IDC_AUTO_START:
+                if (ReadConfigFromUi(*app))
+                {
+                    SaveSettings(*app);
+                    SetStatus(
+                        *app,
+                        app->autoStartOnVrchatDetected
+                            ? L"Auto-start enabled."
+                            : L"Auto-start disabled.");
+                }
+                break;
+
+            case IDC_BINARY_ENABLED:
+            case IDC_BINARY_HYSTERESIS:
+                if (ReadConfigFromUi(*app))
+                {
+                    SaveSettings(*app);
+                    if (LOWORD(wParam) == IDC_BINARY_ENABLED && app->binaryOutputEnabled)
+                    {
+                        const bool sent = UpdateBinaryOutput(*app, true);
+                        SetStatus(*app, sent ? L"Binary output enabled." : L"Binary output enabled; OSC send failed.");
+                    }
+                    else
+                    {
+                        UpdateBinaryOutput(*app, false);
+                    }
                 }
                 break;
 
             case IDC_STOP:
                 app->running = false;
+                app->manuallyStoppedForCurrentVrchatSession =
+                    app->vrchatWasDetected || app->vrchatWindow != nullptr;
                 SetTimer(hwnd, kTimerId, kIdlePollMs, nullptr);
                 OnSample(*app);
                 break;
@@ -1600,7 +2018,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd)
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         1010,
-        790,
+        1050,
         nullptr,
         nullptr,
         instance,
